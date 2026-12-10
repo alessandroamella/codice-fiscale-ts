@@ -57,8 +57,9 @@
     "test:watch": "bun test --watch",
     "test:coverage": "bun test --coverage --coverage-reporter=text --coverage-reporter=lcov",
     "update-municipalities": "bun scripts/update-municipalities.ts",
+    "update-countries": "bun scripts/update-countries.ts",
     "commit-municipalities-update": "bun scripts/commit-municipalities-update.ts",
-    "update-and-commit": "bun run update-municipalities && bun run commit-municipalities-update",
+    "update-and-commit": "bun run update-municipalities; bun run update-countries; bun run commit-municipalities-update",
     "cz": "cz",
     "semantic-release": "semantic-release",
     "prepare": "husky"
@@ -74,6 +75,7 @@
     "@semantic-release/npm": "^13.2.0",
     "@semantic-release/release-notes-generator": "^14.1.1",
     "@types/bun": "^1.4.3",
+    "es-toolkit": "^1.53.1",
     "husky": "^9.1.7",
     "publint": "^0.3.25",
     "semantic-release": "^25.0.9",

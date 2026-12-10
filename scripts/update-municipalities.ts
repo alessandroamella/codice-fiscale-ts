@@ -1,5 +1,10 @@
-import fs from 'node:fs';
 import path from 'node:path';
+
+import type { Municipality } from '../src/types.ts';
+import AnprMissingCadastralCodes from './data/anpr-missing-cadastral-codes.json' with {
+  type: 'json'
+};
+import { dataDir, renderJson, writeIfChanged } from './data-files.ts';
 
 // Current municipalities, as of the given date (dd/mm/yyyy)
 const ISTAT_API_URL =
@@ -27,9 +32,17 @@ interface AnprMunicipality {
   STATO: string;
 }
 
-const dataDir = path.resolve(import.meta.dirname, '../src/data');
-const municipalitiesFilePath = path.join(dataDir, 'municipalities.ts');
-const historicalFilePath = path.join(dataDir, 'historicalMunicipalities.ts');
+/** An entry of anpr-missing-cadastral-codes.json */
+interface MissingCadastralCode {
+  /** Name of the municipality, as in the ANPR archive */
+  name: string;
+  /** Its cadastral code, or the one of the municipality it was merged into */
+  cadastralCode: string;
+  /** Name of the municipality it was merged into, if any */
+  mergedInto?: string;
+}
+
+const municipalitiesFilePath = path.join(dataDir, 'municipalities.json');
 
 async function fetchIstatMunicipalities(): Promise<IstatMunicipality[]> {
   const today = new Date().toLocaleDateString('en-GB', {
@@ -106,45 +119,87 @@ function normalize(str: string): string {
     .replace(/[^A-Z]/g, '');
 }
 
-function formatMunicipalities(istat: IstatMunicipality[]): unknown[][] {
+/** A cadastral code: a letter and three digits */
+const CADASTRAL_CODE_REGEX = /^[A-Z]\d{3}$/;
+
+/**
+ * The ANPR archive has "ND" (not available) as cadastral code for the
+ * historical records of some municipalities: anpr-missing-cadastral-codes.json
+ * gives, by name, the
+ * code of each of them, or of the municipality it was merged into
+ * (`mergedInto`). Records not in it are dropped: without a code they can't be
+ * in a fiscal code.
+ */
+const missingCadastralCodes = new Map(
+  AnprMissingCadastralCodes.map(
+    ({ name, cadastralCode }: MissingCadastralCode) => [
+      normalize(name),
+      cadastralCode
+    ]
+  )
+);
+
+/**
+ * The archive with the "ND" codes replaced from
+ * anpr-missing-cadastral-codes.json; the records with "ND" not in the file are
+ * dropped.
+ */
+function resolveMissingCodes(anpr: AnprMunicipality[]): AnprMunicipality[] {
+  return anpr.flatMap((row) => {
+    if (row.CODCATASTALE !== 'ND') {
+      return [row];
+    }
+    const code = missingCadastralCodes.get(normalize(row.DENOMINAZIONE_IT));
+    return code ? [{ ...row, CODCATASTALE: code }] : [];
+  });
+}
+
+function formatMunicipalities(istat: IstatMunicipality[]): Municipality[] {
   return istat
     .filter((m) => m.COD_CATASTO && m.COMUNE && m.SIGLA_AUTOMOBILISTICA)
-    .map((m) => {
-      const name = m.COMUNE_IT || m.COMUNE;
-      return m.COMUNE_IT && m.COMUNE_A
-        ? [
-            m.COD_CATASTO,
-            name,
-            m.SIGLA_AUTOMOBILISTICA,
-            m.COMUNE_IT,
-            m.COMUNE_A
-          ]
-        : [m.COD_CATASTO, name, m.SIGLA_AUTOMOBILISTICA];
+    .map((m): Municipality => {
+      const bilingual = m.COMUNE_IT && m.COMUNE_A;
+      return {
+        cadastralCode: m.COD_CATASTO,
+        name: m.COMUNE_IT || m.COMUNE,
+        province: m.SIGLA_AUTOMOBILISTICA,
+        italianName: bilingual ? m.COMUNE_IT : undefined,
+        foreignName: bilingual ? m.COMUNE_A : undefined,
+        suppressed: false
+      };
     })
-    .sort((a, b) => String(a[1]).localeCompare(String(b[1]), 'it'));
+    .sort((a, b) => a.name.localeCompare(b.name, 'it'));
 }
 
 /**
  * Names that are no longer in use: suppressed municipalities, and former names
- * of current ones. Sorted by code, most recently ceased first, so a lookup by
- * code finds the last name a municipality had.
+ * of current ones, flagged as suppressed. Sorted by code, most recently ceased
+ * first, so a lookup by code finds the last name a municipality had.
  */
 function formatHistoricalMunicipalities(
   anpr: AnprMunicipality[],
-  current: unknown[][]
-): unknown[][] {
+  current: Municipality[]
+): Municipality[] {
   const currentNames = new Map<string, Set<string>>();
-  for (const [code, ...names] of current) {
+  for (const { cadastralCode, name, italianName, foreignName } of current) {
     currentNames.set(
-      String(code),
-      new Set(names.map((n) => normalize(String(n))))
+      cadastralCode,
+      new Set(
+        [name, italianName, foreignName]
+          .filter((n) => n !== undefined)
+          .map(normalize)
+      )
     );
   }
 
   // Keep one entry per (code, name), the most recently ceased
   const latest = new Map<string, AnprMunicipality>();
-  for (const row of anpr) {
-    if (row.STATO !== 'C' || !row.CODCATASTALE || !row.DENOMINAZIONE_IT) {
+  for (const row of resolveMissingCodes(anpr)) {
+    if (
+      row.STATO !== 'C' ||
+      !CADASTRAL_CODE_REGEX.test(row.CODCATASTALE) ||
+      !row.DENOMINAZIONE_IT
+    ) {
       continue;
     }
     if (
@@ -165,35 +220,13 @@ function formatHistoricalMunicipalities(
         a.CODCATASTALE.localeCompare(b.CODCATASTALE) ||
         b.DATACESSAZIONE.localeCompare(a.DATACESSAZIONE)
     )
-    .map((row) => [
-      row.CODCATASTALE,
-      row.DENOMINAZIONE_IT,
-      row.SIGLAPROVINCIA,
-      row.DATACESSAZIONE
-    ]);
-}
-
-function renderFile(type: string, name: string, entries: unknown[][]): string {
-  return `import type { ${type} } from '../types.ts';
-
-export const ${name}: ${type}[] = [
-${entries.map((entry) => `  ${JSON.stringify(entry)}`).join(',\n')}
-];
-`;
-}
-
-/** Writes the file if its content changed; returns whether it did. */
-function writeIfChanged(filePath: string, content: string): boolean {
-  const current = fs.existsSync(filePath)
-    ? fs.readFileSync(filePath, 'utf8')
-    : '';
-  if (current === content) {
-    console.log(`No changes in ${path.basename(filePath)}`);
-    return false;
-  }
-  fs.writeFileSync(filePath, content);
-  console.log(`Updated ${path.basename(filePath)}`);
-  return true;
+    .map((row) => ({
+      cadastralCode: row.CODCATASTALE,
+      name: row.DENOMINAZIONE_IT,
+      province: row.SIGLAPROVINCIA,
+      suppressed: true,
+      ceasedOn: row.DATACESSAZIONE
+    }));
 }
 
 async function main() {
@@ -209,20 +242,12 @@ async function main() {
       `${municipalities.length} current municipalities, ${historical.length} historical names`
     );
 
-    const changed = [
-      writeIfChanged(
-        municipalitiesFilePath,
-        renderFile('Municipality', 'municipalities', municipalities)
-      ),
-      writeIfChanged(
-        historicalFilePath,
-        renderFile(
-          'HistoricalMunicipality',
-          'historicalMunicipalities',
-          historical
-        )
-      )
-    ].some(Boolean);
+    // Current municipalities first, so a lookup by code finds them before the
+    // suppressed names sharing their code
+    const changed = writeIfChanged(
+      municipalitiesFilePath,
+      renderJson([...municipalities, ...historical])
+    );
 
     // Exit with code 1 to indicate changes were made (useful for CI/CD)
     process.exit(changed ? 1 : 0);

@@ -1,5 +1,10 @@
-import type { FiscalCodeData, Municipality, Person } from './types.ts';
-import { isForeignPerson, isItalianPerson, validatePerson } from './types.ts';
+import type { Country, FiscalCodeData, Municipality, Person } from './types.ts';
+import {
+  COUNTRY_CODE_REGEX,
+  isForeignPerson,
+  MUNICIPALITY_CODE_REGEX,
+  validatePerson
+} from './types.ts';
 
 /**
  * Gets municipality information by code. Codes of suppressed municipalities
@@ -8,8 +13,10 @@ import { isForeignPerson, isItalianPerson, validatePerson } from './types.ts';
  * @param code - The cadastral code to lookup
  * @returns Municipality data
  * @example
- * await getMunicipalityByCode("H501"); // Returns ["H501", "Roma", "RM"]
- * await getMunicipalityByCode("A558"); // Returns ["A558", "PORRETTA TERME", "BO"]
+ * await getMunicipalityByCode("H501");
+ * // Returns { cadastralCode: "H501", name: "Roma", province: "RM", suppressed: false }
+ * await getMunicipalityByCode("A558");
+ * // Returns { cadastralCode: "A558", name: "PORRETTA TERME", province: "BO", suppressed: true, ceasedOn: "2015-12-31" }
  * @throws If the municipality code is invalid
  */
 export async function getMunicipalityByCode(
@@ -18,29 +25,17 @@ export async function getMunicipalityByCode(
   // Dynamically import municipalities data
   const { municipalities } = await import('./data/municipalities.ts');
 
-  // Find municipality by code
+  // Find municipality by code. Current ones come first, then suppressed ones
+  // (sorted most recent name first)
   const municipality = municipalities.find(
-    ([cadastralCode]) => cadastralCode === code
+    ({ cadastralCode }) => cadastralCode === code
   );
 
-  if (municipality) {
-    return municipality;
-  }
-
-  // Fall back to suppressed municipalities (sorted most recent name first)
-  const { historicalMunicipalities } = await import(
-    './data/historicalMunicipalities.ts'
-  );
-  const historical = historicalMunicipalities.find(
-    ([cadastralCode]) => cadastralCode === code
-  );
-
-  if (!historical) {
+  if (!municipality) {
     throw new Error(`Invalid municipality code: ${code}`);
   }
 
-  const [cadastralCode, name, province] = historical;
-  return [cadastralCode, name, province];
+  return municipality;
 }
 
 /**
@@ -294,72 +289,70 @@ export function calculateDayGenderCode(date: Date, gender: 'M' | 'F'): string {
  * municipality matches.
  * @param province - Optional province (e.g. "BZ") used to disambiguate when
  * several municipalities share the same name
+ * @param includeSuppressed - Whether to fall back to suppressed municipalities
+ * and former names when no current municipality matches (default: `true`)
  * @returns The cadastral code for the municipality
  * @example
  * await getMunicipalCodeFromPlace("ROMA"); // Returns "H501"
  * await getMunicipalCodeFromPlace("H501"); // Returns "H501"
  * await getMunicipalCodeFromPlace("Peglio", "PU"); // Disambiguates by province
  * await getMunicipalCodeFromPlace("Porretta Terme"); // Returns "A558" (suppressed in 2016)
+ * await getMunicipalCodeFromPlace("Porretta Terme", undefined, false); // Throws
  * @throws If the place is not found
  */
 export async function getMunicipalCodeFromPlace(
   place: string,
-  province?: string
+  province?: string,
+  includeSuppressed = true
 ): Promise<string> {
   // Dynamically import municipalities data
   const { municipalities } = await import('./data/municipalities.ts');
   const normalizedPlace = normalizeString(place);
   const code = place.trim().toUpperCase();
 
-  // If the place is exactly 4 characters, it might be a cadastral code itself
-  const isCode = (cadastralCode: string) => cadastralCode === code;
-  if (code.length === 4 && municipalities.some(([c]) => isCode(c))) {
-    return code;
+  // Match by cadastral code or by any name variant (Italian name, plus both
+  // names if bilingual), current municipalities first
+  const matches = municipalities
+    .filter(
+      ({ cadastralCode, name, italianName, foreignName, suppressed }) =>
+        (includeSuppressed || !suppressed) &&
+        (cadastralCode === code ||
+          [name, italianName, foreignName].some(
+            (variant) => variant && normalizeString(variant) === normalizedPlace
+          ))
+    )
+    .sort((a, b) => Number(a.suppressed) - Number(b.suppressed));
+
+  const [best] = matches;
+  if (!best) {
+    throw new Error(`Invalid birth place: ${place}`);
   }
 
-  // Match by any name variant (Italian name, plus both names if bilingual).
-  const matches = municipalities.filter((municipality) =>
-    municipality
-      .slice(1)
-      .filter((_, index) => index !== 1) // skip the province column
-      .some((name) => normalizeString(name) === normalizedPlace)
+  if (matches.length === 1) {
+    return best.cadastralCode;
+  }
+
+  // A suppressed name is used only when no current municipality matches
+  const candidates = matches.filter(
+    ({ suppressed }) => suppressed === best.suppressed
   );
-
-  if (matches.length > 0) {
-    return pickByProvince(matches, province)[0];
-  }
-
-  // No current municipality matches: try suppressed ones and former names
-  const { historicalMunicipalities } = await import(
-    './data/historicalMunicipalities.ts'
-  );
-
-  if (code.length === 4 && historicalMunicipalities.some(([c]) => isCode(c))) {
-    return code;
-  }
-
-  const historicalMatches = historicalMunicipalities.filter(
-    ([, name]) => normalizeString(name) === normalizedPlace
-  );
-
-  if (historicalMatches.length > 0) {
-    return pickByProvince(historicalMatches, province)[0];
-  }
-
-  throw new Error(`Invalid birth place: ${place}`);
+  return pickByProvince(candidates, province).cadastralCode;
 }
 
 /**
  * When a name is ambiguous, prefer the match in the requested province
  * (if any), otherwise the first match.
  */
-function pickByProvince<T extends [string, string, string, ...string[]]>(
-  matches: T[],
+function pickByProvince(
+  matches: Municipality[],
   province: string | undefined
-): T {
+): Municipality {
   const byProvince =
     province &&
-    matches.find(([, , prov]) => prov.toUpperCase() === province.toUpperCase());
+    matches.find(
+      (municipality) =>
+        municipality.province.toUpperCase() === province.toUpperCase()
+    );
   return byProvince || matches[0]!;
 }
 
@@ -374,13 +367,68 @@ function pickByProvince<T extends [string, string, string, ...string[]]>(
 export async function getCountryCode(countryCode: string): Promise<string> {
   // Dynamically import countries data
   const { countries } = await import('./data/countries.ts');
-  const country = countries.find(([, alpha2]) => alpha2 === countryCode);
+  // Only current countries: a suppressed one may share the alpha2 code of the
+  // state that replaced it (e.g. the old cadastral code of Georgia)
+  const country = countries.find(
+    ({ alpha2, suppressed }) => !suppressed && alpha2 === countryCode
+  );
 
   if (!country) {
     throw new Error(`Invalid country code: ${countryCode}`);
   }
 
-  return country[0]!;
+  return country.cadastralCode;
+}
+
+/**
+ * Gets a country by cadastral code, suppressed countries included: it is the
+ * only code that those and the ones without an ISO code have.
+ * @param code - The cadastral code (e.g. "Z135")
+ * @returns Country data
+ * @throws If the country code is invalid
+ */
+async function getCountryByCode(code: string): Promise<Country> {
+  const { countries } = await import('./data/countries.ts');
+  const country = countries.find(({ cadastralCode }) => cadastralCode === code);
+
+  if (!country) {
+    throw new Error(`Invalid country code: ${code}`);
+  }
+
+  return country;
+}
+
+/**
+ * Checks that a cadastral code is known: the one of an Italian municipality
+ * or of a foreign country. Suppressed ones are valid too, since people born
+ * there still carry them in their fiscal code. The comparison is exact, so the
+ * code must be uppercase. Municipalities that have no code, listed with `ND`,
+ * are not valid.
+ * @param code - The cadastral code to check
+ * @returns True if the code is the cadastral code of a municipality or of a
+ * foreign country, false otherwise
+ * @example
+ * await isValidCadastralCode("H501"); // Returns true (Roma)
+ * await isValidCadastralCode("A558"); // Returns true (Porretta Terme, suppressed)
+ * await isValidCadastralCode("Z404"); // Returns true (Stati Uniti d'America)
+ * await isValidCadastralCode("Z135"); // Returns true (Unione Sovietica, suppressed)
+ * await isValidCadastralCode("Z999"); // Returns false
+ * await isValidCadastralCode("ROMA"); // Returns false (a name, not a code)
+ */
+export async function isValidCadastralCode(code: string): Promise<boolean> {
+  try {
+    if (COUNTRY_CODE_REGEX.test(code)) {
+      await getCountryByCode(code);
+      return true;
+    }
+    if (MUNICIPALITY_CODE_REGEX.test(code)) {
+      await getMunicipalityByCode(code);
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -556,9 +604,9 @@ export function decodeDay(dayCode: number): number {
  *   lastName: "Rossi",
  *   gender: "M",
  *   birthDate: "1990-01-15",
- *   birthPlace: "ROMA"
+ *   cadastralCode: "H501"
  * \}); // Returns "RSSMRA90A15H501K"
- * @throws If the person data is invalid
+ * @throws If the person data is invalid, or the cadastral code is unknown
  */
 export async function calculateFiscalCode(person: Person): Promise<string> {
   // Validate person object
@@ -571,27 +619,62 @@ export async function calculateFiscalCode(person: Person): Promise<string> {
   const monthCode = calculateMonthCode(birthDate);
   const dayGenderCode = calculateDayGenderCode(birthDate, person.gender);
 
-  let placeCode: string;
-
+  // The cadastral code must be known, suppressed ones included
+  const { cadastralCode } = person;
   if (isForeignPerson(person)) {
-    placeCode = await getCountryCode(person.foreignCountry);
-  } else if (isItalianPerson(person)) {
-    placeCode = await getMunicipalCodeFromPlace(
-      person.birthPlace,
-      person.birthProvince
-    );
+    await getCountryByCode(cadastralCode);
   } else {
-    // This should never happen because validatePerson would throw first
-    throw new Error(
-      'Either birthPlace must be provided with foreignCountry being undefined or "IT", or foreignCountry must be provided (not "IT") without birthPlace'
-    );
+    await getMunicipalityByCode(cadastralCode);
   }
 
   const partialCode =
-    lastName + firstName + yearCode + monthCode + dayGenderCode + placeCode;
+    lastName + firstName + yearCode + monthCode + dayGenderCode + cadastralCode;
   const checkChar = calculateCheckCharacter(partialCode);
 
   return partialCode + checkChar;
+}
+
+/**
+ * Checks that a fiscal code is valid and belongs to a person: it is the one
+ * calculated from the person data, omocodia tolerated (a fiscal code with
+ * omocodia matches the same data as the one without it).
+ * @param fiscalCode - The fiscal code to check
+ * @param person - The person data the fiscal code must match. Like in
+ * `calculateFiscalCode`, `birthDate` can be a `"YYYY-MM-DD"` string
+ * (recommended) or a `Date`, whose local date is used.
+ * @returns True if the fiscal code is valid and matches the person, false
+ * otherwise, also if the person data is invalid or its cadastral code unknown
+ * @example
+ * const person = \{
+ *   firstName: "Mario",
+ *   lastName: "Rossi",
+ *   gender: "M",
+ *   birthDate: "1990-01-15",
+ *   cadastralCode: "H501"
+ * \};
+ * await isFiscalCodeConsistent("RSSMRA90A15H501K", person); // Returns true
+ * await isFiscalCodeConsistent("RSSMRA90A15H501K", \{ ...person, lastName: "Bianchi" \}); // Returns false
+ */
+export async function isFiscalCodeConsistent(
+  fiscalCode: string,
+  person: Person
+): Promise<boolean> {
+  try {
+    if (!isValidFiscalCode(fiscalCode)) {
+      return false;
+    }
+
+    const expected = await calculateFiscalCode(person);
+
+    // The calculated code has no omocodia and its own check character: compare
+    // the first 15 characters, with the omocodia of the given one reverted
+    return (
+      normalizeOmocodia(fiscalCode.toUpperCase().trim()).slice(0, 15) ===
+      expected.slice(0, 15)
+    );
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -670,8 +753,8 @@ export function isValidFiscalCode(fiscalCode: string): boolean {
  * @returns Object containing decoded information (birth date, gender, place).
  * `birthDate` is local midnight of the birth day; prefer `birthDateISO`
  * (`"YYYY-MM-DD"`), which does not depend on the time zone. For people born
- * abroad, `foreignCountry` is left out when the country code is not mapped to
- * an ISO code (e.g. former states); `cadastralCode` is always set.
+ * abroad, the country is given by its `cadastralCode` (`Z###`), which can be
+ * passed back as is to `calculateFiscalCode`.
  * @example
  * await decodeFiscalCode("RSSMRA90A15H501K");
  * // Returns \{
@@ -717,22 +800,16 @@ export async function decodeFiscalCode(
     cadastralCode: municipalCode
   };
 
-  // Check if born outside Italy (Z code)
+  // Born abroad (Z code): the cadastral code identifies the country
   if (municipalCode.startsWith('Z')) {
-    // Need to look up the ISO country code from the cadastral code
-    const { countries } = await import('./data/countries.ts');
-    const countryEntry = countries.find((c) => c[0] === municipalCode);
-
-    return countryEntry
-      ? { ...personData, foreignCountry: countryEntry[1] }
-      : personData;
+    return personData;
   }
   // Find birth place by cadastral code (reverse lookup)
   const birthPlaceInfo = await getMunicipalityByCode(municipalCode);
 
   return {
     ...personData,
-    birthPlace: birthPlaceInfo[1],
-    birthProvince: birthPlaceInfo[2]
+    birthPlace: birthPlaceInfo.name,
+    birthProvince: birthPlaceInfo.province
   };
 }
