@@ -34,7 +34,7 @@ async function runCommand(
  */
 async function hasChanges(): Promise<boolean> {
   const { stdout } = await execPromise(
-    'git status --porcelain src/data/municipalities.ts src/data/historicalMunicipalities.ts'
+    'git status --porcelain src/data/municipalities.json src/data/countries.json'
   );
   return stdout.trim().length > 0;
 }
@@ -48,8 +48,8 @@ async function commitChanges(): Promise<void> {
   // Stage the municipalities data files
   const stageResult = await runCommand('git', [
     'add',
-    'src/data/municipalities.ts',
-    'src/data/historicalMunicipalities.ts'
+    'src/data/municipalities.json',
+    'src/data/countries.json'
   ]);
   if (stageResult.code !== 0) {
     console.error('Failed to stage changes:', stageResult.stderr);

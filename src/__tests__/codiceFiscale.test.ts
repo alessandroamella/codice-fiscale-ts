@@ -1,5 +1,7 @@
-import { deepEqual, equal, throws } from 'node:assert/strict';
+import { deepEqual, equal, rejects, throws } from 'node:assert/strict';
 import { describe, it } from 'node:test';
+
+import { sample } from 'es-toolkit';
 
 import {
   calculateCheckCharacter,
@@ -12,10 +14,15 @@ import {
   decodeFiscalCode,
   extractConsonants,
   extractVowels,
+  getCountryCode,
+  getForeignCountries,
   getMunicipalCodeFromPlace,
+  getMunicipalities,
   getMunicipalityByCode,
+  isFiscalCodeConsistent,
   isForeignPerson,
   isItalianPerson,
+  isValidCadastralCode,
   isValidFiscalCode,
   normalizeOmocodia,
   normalizeString,
@@ -28,8 +35,7 @@ const testPerson = {
   lastName: 'Rossi',
   birthDate: new Date(1980, 0, 1), // January 1, 1980
   gender: 'M' as const,
-  birthPlace: 'ROMA',
-  birthProvince: 'RM'
+  cadastralCode: 'H501' // Roma
 };
 
 // Test foreign person
@@ -38,7 +44,7 @@ const testForeignPerson = {
   lastName: 'Smith',
   birthDate: new Date(1980, 0, 1),
   gender: 'M' as const,
-  foreignCountry: 'US'
+  cadastralCode: 'Z404' // Stati Uniti d'America
 };
 
 await describe('Codice Fiscale Functions', async () => {
@@ -233,7 +239,7 @@ await describe('Codice Fiscale Functions', async () => {
       equal(decoded.birthDate!.getFullYear(), 1980);
       equal(decoded.birthDate!.getMonth(), 0); // January
       equal(decoded.birthDate!.getDate(), 1);
-      equal(decoded.foreignCountry, 'US'); // Should extract the foreign country code
+      equal(decoded.cadastralCode, 'Z404'); // Should extract the country code
       equal(decoded.birthPlace, undefined); // Should not have a birth place
     });
 
@@ -327,50 +333,29 @@ await describe('Codice Fiscale Functions', async () => {
         }
       });
 
-      await it('throws error when both birthPlace and foreignCountry are provided', async () => {
-        try {
-          // Create object with both birthPlace and foreignCountry for testing
-          const invalidPerson = {
-            firstName: 'Mario',
-            lastName: 'Rossi',
-            birthDate: new Date(1980, 0, 1),
-            gender: 'M' as const,
-            birthPlace: 'ROMA',
-            foreignCountry: 'US'
-          };
-          // Use type assertion for test purposes
-          validatePerson(
-            invalidPerson as unknown as import('../types.ts').Person
-          );
-          equal(true, false, 'Expected to throw error');
-        } catch (error) {
-          equal(
-            (error as Error).message,
-            'Either birthPlace must be provided with foreignCountry being undefined or "IT", or foreignCountry must be provided (not "IT") without birthPlace'
-          );
-        }
+      await it('throws error for a malformed cadastral code', async () => {
+        throws(
+          () => validatePerson({ ...testPerson, cadastralCode: 'H5011' }),
+          {
+            message:
+              'Valid cadastral code is required (a municipality like "H501" or a country like "Z404")'
+          }
+        );
       });
 
-      await it('throws error when neither birthPlace nor foreignCountry is provided', async () => {
-        try {
-          // Create object without birthPlace or foreignCountry
-          const invalidPerson = {
-            firstName: 'Mario',
-            lastName: 'Rossi',
-            birthDate: new Date(1980, 0, 1),
-            gender: 'M' as const
-          };
-          // Use type assertion for test purposes
-          validatePerson(
-            invalidPerson as unknown as import('../types.ts').Person
-          );
-          equal(true, false, 'Expected to throw error');
-        } catch (error) {
-          equal(
-            (error as Error).message,
-            'Either birthPlace must be provided with foreignCountry being undefined or "IT", or foreignCountry must be provided (not "IT") without birthPlace'
-          );
-        }
+      await it('throws error when the cadastral code is missing', async () => {
+        const { cadastralCode: _, ...invalidPerson } = testPerson;
+        throws(
+          () =>
+            validatePerson(
+              // Use type assertion for test purposes
+              invalidPerson as unknown as import('../types.ts').Person
+            ),
+          {
+            message:
+              'Valid cadastral code is required (a municipality like "H501" or a country like "Z404")'
+          }
+        );
       });
     });
   });
@@ -396,6 +381,41 @@ await describe('Codice Fiscale Functions', async () => {
     await it('calculates fiscal code for valid Foreign person', async () => {
       const fiscalCode = await calculateFiscalCode(testForeignPerson);
       equal(fiscalCode.length, 16);
+    });
+
+    await it('rejects unknown municipality codes', async () => {
+      await rejects(
+        calculateFiscalCode({ ...testPerson, cadastralCode: 'A000' }),
+        { message: 'Invalid municipality code: A000' }
+      );
+    });
+
+    await it('ignores the informative place fields', async () => {
+      equal(
+        await calculateFiscalCode({
+          ...testPerson,
+          birthPlace: 'Milano',
+          birthProvince: 'MI'
+        }),
+        await calculateFiscalCode(testPerson)
+      );
+    });
+
+    await it('calculates the code from a place name converted first', async () => {
+      equal(
+        await calculateFiscalCode({
+          ...testPerson,
+          cadastralCode: await getMunicipalCodeFromPlace('Roma')
+        }),
+        await calculateFiscalCode(testPerson)
+      );
+      equal(
+        await calculateFiscalCode({
+          ...testForeignPerson,
+          cadastralCode: await getCountryCode('US')
+        }),
+        await calculateFiscalCode(testForeignPerson)
+      );
     });
   });
 
@@ -449,8 +469,7 @@ await describe('Codice Fiscale Functions', async () => {
       // Porretta Terme was merged into Alto Reno Terme in 2016
       const fiscalCode = await calculateFiscalCode({
         ...testPerson,
-        birthPlace: 'Porretta Terme',
-        birthProvince: undefined
+        cadastralCode: 'A558'
       });
       equal(fiscalCode.substring(11, 15), 'A558');
     });
@@ -468,15 +487,31 @@ await describe('Codice Fiscale Functions', async () => {
     await it('resolves former names and historical codes', async () => {
       equal(await getMunicipalCodeFromPlace('Bagni della Porretta'), 'A558');
       equal(await getMunicipalCodeFromPlace('A558'), 'A558');
-      deepEqual(await getMunicipalityByCode('A558'), [
-        'A558',
-        'PORRETTA TERME',
-        'BO'
-      ]);
+      deepEqual(await getMunicipalityByCode('A558'), {
+        cadastralCode: 'A558',
+        name: 'PORRETTA TERME',
+        province: 'BO',
+        suppressed: true,
+        ceasedOn: '2015-12-31'
+      });
+    });
+
+    await it('skips suppressed municipalities when asked to', async () => {
+      for (const place of ['Bagni della Porretta', 'A558']) {
+        await rejects(getMunicipalCodeFromPlace(place, undefined, false), {
+          message: `Invalid birth place: ${place}`
+        });
+      }
+      equal(await getMunicipalCodeFromPlace('Roma', undefined, false), 'H501');
     });
 
     await it('prefers current municipalities over historical names', async () => {
-      deepEqual(await getMunicipalityByCode('H501'), ['H501', 'Roma', 'RM']);
+      deepEqual(await getMunicipalityByCode('H501'), {
+        cadastralCode: 'H501',
+        name: 'Roma',
+        province: 'RM',
+        suppressed: false
+      });
     });
 
     await it('knows recently established municipalities', async () => {
@@ -485,24 +520,310 @@ await describe('Codice Fiscale Functions', async () => {
     });
   });
 
+  await describe('suppressed in the lists', async () => {
+    await it('lists only current municipalities by default', async () => {
+      const municipalities = await getMunicipalities();
+      equal(
+        municipalities.some(({ suppressed }) => suppressed),
+        false
+      );
+      deepEqual(
+        municipalities.find(({ cadastralCode }) => cadastralCode === 'A952'),
+        {
+          cadastralCode: 'A952',
+          name: 'Bolzano',
+          province: 'BZ',
+          italianName: 'Bolzano',
+          foreignName: 'Bozen',
+          suppressed: false
+        }
+      );
+    });
+
+    await it('lists suppressed municipalities and former names on request', async () => {
+      const municipalities = await getMunicipalities({
+        includeSuppressed: true
+      });
+      deepEqual(
+        municipalities.find(({ cadastralCode }) => cadastralCode === 'A558'),
+        {
+          cadastralCode: 'A558',
+          name: 'PORRETTA TERME',
+          province: 'BO',
+          suppressed: true,
+          ceasedOn: '2015-12-31'
+        }
+      );
+    });
+
+    await it('lists only current countries by default', async () => {
+      const countries = await getForeignCountries();
+      equal(
+        countries.some(({ suppressed }) => suppressed),
+        false
+      );
+      deepEqual(
+        countries.find(({ cadastralCode }) => cadastralCode === 'Z404'),
+        {
+          cadastralCode: 'Z404',
+          alpha2: 'US',
+          name: "Stati Uniti d'America",
+          suppressed: false
+        }
+      );
+      // Current, without an ISO code
+      deepEqual(
+        countries.find(({ cadastralCode }) => cadastralCode === 'Z800'),
+        {
+          cadastralCode: 'Z800',
+          name: 'DIPENDENZE CANADESI',
+          suppressed: false
+        }
+      );
+    });
+
+    await it('lists suppressed countries on request', async () => {
+      const countries = await getForeignCountries({ includeSuppressed: true });
+      // Ceased since 1990, with the date from ISTAT
+      deepEqual(
+        countries.find(({ cadastralCode }) => cadastralCode === 'Z135'),
+        {
+          cadastralCode: 'Z135',
+          alpha2: 'SU',
+          name: 'Unione Sovietica',
+          suppressed: true,
+          ceasedOn: '1991-12-31'
+        }
+      );
+      // Ceased before 1990, from the Agenzia delle Entrate only
+      deepEqual(
+        countries.find(({ cadastralCode }) => cadastralCode === 'Z244'),
+        { cadastralCode: 'Z244', name: 'VIETNAM DEL SUD', suppressed: true }
+      );
+      // Old cadastral code of a state that still exists
+      deepEqual(
+        countries.find(({ cadastralCode }) => cadastralCode === 'Z136'),
+        {
+          cadastralCode: 'Z136',
+          alpha2: 'GE',
+          name: 'GEORGIA',
+          suppressed: true
+        }
+      );
+    });
+
+    await it('maps an alpha2 code to the current cadastral code', async () => {
+      // Georgia had Z136 before Z254
+      equal(await getCountryCode('GE'), 'Z254');
+    });
+
+    await it('decodes the cadastral code of suppressed countries, to be passed back', async () => {
+      const fiscalCode = await calculateFiscalCode({
+        ...testForeignPerson,
+        cadastralCode: 'Z136'
+      });
+      const { cadastralCode } = await decodeFiscalCode(fiscalCode);
+      equal(cadastralCode, 'Z136');
+      equal(
+        await calculateFiscalCode({ ...testForeignPerson, cadastralCode }),
+        fiscalCode
+      );
+    });
+  });
+
   await describe('foreign birth places', async () => {
-    await it('leaves foreignCountry out for unmapped country codes', async () => {
+    await it('calculates the code for countries that no longer exist', async () => {
+      // Soviet Union, ceased in 1991
+      const fiscalCode = await calculateFiscalCode({
+        ...testForeignPerson,
+        cadastralCode: 'Z135'
+      });
+      equal(fiscalCode.substring(11, 15), 'Z135');
+      equal((await decodeFiscalCode(fiscalCode)).cadastralCode, 'Z135');
+    });
+
+    await it('rejects unknown cadastral country codes', async () => {
+      await rejects(
+        calculateFiscalCode({ ...testForeignPerson, cadastralCode: 'Z999' }),
+        { message: 'Invalid country code: Z999' }
+      );
+    });
+
+    await it('tells Italian and foreign people apart by the cadastral code', async () => {
+      equal(isForeignPerson({ ...testPerson, cadastralCode: 'Z135' }), true);
+      equal(isItalianPerson({ ...testPerson, cadastralCode: 'Z135' }), false);
+      equal(isForeignPerson({ ...testPerson, cadastralCode: 'A558' }), false);
+      equal(isItalianPerson({ ...testPerson, cadastralCode: 'A558' }), true);
+    });
+
+    await it('decodes unknown country codes too', async () => {
       const base = 'RSSMRA80A01Z999';
       const decoded = await decodeFiscalCode(
         base + calculateCheckCharacter(base)
       );
       equal(decoded.cadastralCode, 'Z999');
-      equal(decoded.foreignCountry, undefined);
+    });
+  });
+
+  await describe('isValidCadastralCode', async () => {
+    await it('accepts the cadastral code of a municipality', async () => {
+      equal(await isValidCadastralCode('H501'), true);
     });
 
-    await it('accepts explicitly undefined optional fields', async () => {
+    await it('accepts the cadastral code of a suppressed municipality', async () => {
+      equal(await isValidCadastralCode('A558'), true);
+    });
+
+    await it('accepts the cadastral code of a foreign country', async () => {
+      equal(await isValidCadastralCode('Z404'), true);
+    });
+
+    await it('accepts the cadastral code of a suppressed country', async () => {
+      // Soviet Union, ceased since 1990, and South Vietnam, with no ISO code
+      equal(await isValidCadastralCode('Z135'), true);
+      equal(await isValidCadastralCode('Z244'), true);
+    });
+
+    await it('accepts the codes of the lists, suppressed ones included', async () => {
+      const municipalities = await getMunicipalities({
+        includeSuppressed: true
+      });
+      const countries = await getForeignCountries({ includeSuppressed: true });
+      const municipality = sample(municipalities.filter((m) => !m.suppressed));
+      const suppressedMunicipality = sample(
+        municipalities.filter((m) => m.suppressed)
+      );
+      const country = sample(countries.filter((c) => !c.suppressed));
+      const suppressedCountry = sample(countries.filter((c) => c.suppressed));
+
+      // The code is in the message, to reproduce a failure
       equal(
-        isForeignPerson({ ...testForeignPerson, birthPlace: undefined }),
-        true
+        await isValidCadastralCode(municipality.cadastralCode),
+        true,
+        municipality.cadastralCode
       );
       equal(
-        isItalianPerson({ ...testPerson, foreignCountry: undefined }),
+        await isValidCadastralCode(suppressedMunicipality.cadastralCode),
+        true,
+        suppressedMunicipality.cadastralCode
+      );
+      equal(
+        await isValidCadastralCode(country.cadastralCode),
+        true,
+        country.cadastralCode
+      );
+      equal(
+        await isValidCadastralCode(suppressedCountry.cadastralCode),
+        true,
+        suppressedCountry.cadastralCode
+      );
+    });
+
+    await it('rejects unknown cadastral codes', async () => {
+      equal(await isValidCadastralCode('A000'), false);
+      equal(await isValidCadastralCode('Z999'), false);
+    });
+
+    await it('rejects what is not a cadastral code', async () => {
+      equal(await isValidCadastralCode(''), false);
+      equal(await isValidCadastralCode('ROMA'), false);
+      equal(await isValidCadastralCode('H5011'), false);
+      equal(await isValidCadastralCode('h501'), false);
+      equal(await isValidCadastralCode(' H501'), false);
+    });
+
+    await it('rejects ND, which stands for no code in the ANPR archive', async () => {
+      equal(await isValidCadastralCode('ND'), false);
+    });
+  });
+
+  await describe('isFiscalCodeConsistent', async () => {
+    await it('accepts the fiscal code of the person', async () => {
+      const fiscalCode = await calculateFiscalCode(testPerson);
+
+      equal(await isFiscalCodeConsistent(fiscalCode, testPerson), true);
+      equal(
+        await isFiscalCodeConsistent(
+          await calculateFiscalCode(testForeignPerson),
+          testForeignPerson
+        ),
         true
+      );
+    });
+
+    await it('accepts a person born in a suppressed municipality or country', async () => {
+      for (const cadastralCode of ['A558', 'Z135']) {
+        const person = { ...testPerson, cadastralCode };
+
+        equal(
+          await isFiscalCodeConsistent(
+            await calculateFiscalCode(person),
+            person
+          ),
+          true,
+          cadastralCode
+        );
+      }
+    });
+
+    await it('accepts a fiscal code with omocodia', async () => {
+      const fiscalCode = await calculateFiscalCode(testPerson);
+      // The last digit of the cadastral code (H501) replaced by its letter
+      const body = `${fiscalCode.slice(0, 14)}M`;
+      const omocodic = body + calculateCheckCharacter(body);
+
+      equal(omocodic === fiscalCode, false);
+      equal(await isFiscalCodeConsistent(omocodic, testPerson), true);
+    });
+
+    await it('rejects the fiscal code of other data', async () => {
+      const fiscalCode = await calculateFiscalCode(testPerson);
+      const others = [
+        { ...testPerson, firstName: 'Giuseppe' },
+        { ...testPerson, lastName: 'Bianchi' },
+        { ...testPerson, gender: 'F' as const },
+        { ...testPerson, birthDate: new Date(1981, 0, 1) },
+        { ...testPerson, birthDate: '1980-01-02' },
+        { ...testPerson, cadastralCode: 'F205' },
+        { ...testPerson, cadastralCode: 'Z404' }
+      ];
+
+      for (const person of others) {
+        equal(
+          await isFiscalCodeConsistent(fiscalCode, person),
+          false,
+          JSON.stringify(person)
+        );
+      }
+    });
+
+    await it('rejects a fiscal code that is not valid', async () => {
+      const fiscalCode = await calculateFiscalCode(testPerson);
+      const wrongCheck = `${fiscalCode.slice(0, 15)}${fiscalCode.endsWith('A') ? 'B' : 'A'}`;
+
+      equal(await isFiscalCodeConsistent(wrongCheck, testPerson), false);
+      equal(await isFiscalCodeConsistent('INVALID', testPerson), false);
+      equal(await isFiscalCodeConsistent('', testPerson), false);
+    });
+
+    await it('rejects invalid person data and unknown cadastral codes', async () => {
+      const fiscalCode = await calculateFiscalCode(testPerson);
+
+      equal(
+        await isFiscalCodeConsistent(fiscalCode, {
+          ...testPerson,
+          firstName: ''
+        }),
+        false
+      );
+      // Well formed, but no municipality has it
+      const body = `${fiscalCode.slice(0, 11)}A000`;
+      equal(
+        await isFiscalCodeConsistent(body + calculateCheckCharacter(body), {
+          ...testPerson,
+          cadastralCode: 'A000'
+        }),
+        false
       );
     });
   });

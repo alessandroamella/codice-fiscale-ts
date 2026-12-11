@@ -1,0 +1,34 @@
+[
+  { "name": "Arizzano", "cadastralCode": "A409" },
+  {
+    "name": "Campiglia Soana",
+    "cadastralCode": "B510",
+    "mergedInto": "Valprato Soana"
+  },
+  { "name": "Caravino", "cadastralCode": "B733" },
+  {
+    "name": "Cugliate",
+    "cadastralCode": "D199",
+    "mergedInto": "Cugliate-Fabiasco"
+  },
+  {
+    "name": "Cuveglio in Valle",
+    "cadastralCode": "D238",
+    "mergedInto": "Cuveglio"
+  },
+  { "name": "Gonnosnò", "cadastralCode": "D585" },
+  {
+    "name": "Prato di Venosta",
+    "cadastralCode": "H004",
+    "mergedInto": "Prato allo Stelvio"
+  },
+  { "name": "Ruinas", "cadastralCode": "F271" },
+  { "name": "San Siro", "cadastralCode": "I162" },
+  {
+    "name": "Senale",
+    "cadastralCode": "I603",
+    "mergedInto": "Senale-San Felice"
+  },
+  { "name": "Siamanna", "cadastralCode": "I718" },
+  { "name": "Tortolì", "cadastralCode": "A355" }
+]
